@@ -2,6 +2,9 @@
 
 import datetime
 import operator
+import os
+import tempfile
+import threading
 
 import sqlalchemy as sa
 from sqlalchemy import and_
@@ -31,6 +34,7 @@ from sqlalchemy.orm import mapped_column
 from sqlalchemy.orm import relationship
 from sqlalchemy.orm import Session
 from sqlalchemy.orm import undefer
+from sqlalchemy.schema import sort_tables_and_constraints
 from sqlalchemy.sql import operators
 from sqlalchemy.sql.selectable import LABEL_STYLE_TABLENAME_PLUS_COL
 from sqlalchemy.testing import assert_raises_message
@@ -3321,6 +3325,376 @@ class SelectUniqueTest(_fixtures.FixtureTest):
             result.scalars().unique().all(),
             [u for u in self.static.user_address_result if u.addresses],
         )
+
+
+class JoinedloadContainsEagerDedupTest(_fixtures.FixtureTest):
+    """Regression tests for duplicate-row deduplication when multi-level
+    joinedload, explicit joins and contains_eager are combined.
+
+    The combinations below produce duplicate primary key rows for the
+    lead entity.  They pin down that unique() collapses those rows to
+    one object per primary key, that LIMIT/OFFSET pagination behaves
+    consistently, that collection relationships are populated exactly
+    once with the full set of members, and that dedup state is not
+    shared across concurrently consumed results.
+    """
+
+    run_inserts = "once"
+    run_deletes = None
+
+    @classmethod
+    def setup_mappers(cls):
+        cls._setup_stock_mapping()
+
+    def _ce_addresses_stmt(self):
+        User, Address = self.classes.User, self.classes.Address
+
+        # explicit join + contains_eager on a collection, chained into a
+        # second-level joinedload, plus another collection joinedload:
+        # users x addresses x orders rows -> duplicate user PKs
+        return (
+            select(User)
+            .join(User.addresses)
+            .options(
+                contains_eager(User.addresses).joinedload(Address.dingaling),
+                joinedload(User.orders),
+            )
+            .order_by(User.id)
+        )
+
+    def _assert_users_7_8_9(self, users):
+        User, Address, Order = (
+            self.classes.User,
+            self.classes.Address,
+            self.classes.Order,
+        )
+
+        # one object per primary key, in order
+        eq_([u.id for u in users], [7, 8, 9])
+        eq_(len({id(u) for u in users}), 3)
+
+        # collections populated exactly once, no duplicate members
+        eq_(
+            users,
+            [
+                User(
+                    id=7,
+                    addresses=[Address(id=1)],
+                    orders=[Order(id=1), Order(id=3), Order(id=5)],
+                ),
+                User(
+                    id=8,
+                    addresses=[Address(id=2), Address(id=3), Address(id=4)],
+                    orders=[],
+                ),
+                User(
+                    id=9,
+                    addresses=[Address(id=5)],
+                    orders=[Order(id=2), Order(id=4)],
+                ),
+            ],
+        )
+
+        # second-level joinedload populated dingaling without lazy loads
+        is_(users[0].addresses[0].dingaling, None)
+        eq_(users[1].addresses[0].dingaling.id, 1)
+        is_(users[1].addresses[1].dingaling, None)
+        eq_(users[2].addresses[0].dingaling.id, 2)
+        for u in users:
+            for a in u.addresses:
+                assert "dingaling" in a.__dict__
+
+    def test_multilevel_joinedload_contains_eager_dedup(self):
+        sess = fixture_session()
+        users = (
+            sess.execute(self._ce_addresses_stmt()).unique().scalars().all()
+        )
+        self._assert_users_7_8_9(users)
+
+    def test_contains_eager_orders_multilevel_joinedload_addresses(self):
+        User, Address, Order = (
+            self.classes.User,
+            self.classes.Address,
+            self.classes.Order,
+        )
+
+        # explicit join + contains_eager on orders, multi-level joinedload
+        # on addresses -> dingaling: users x orders x addresses rows
+        stmt = (
+            select(User)
+            .join(User.orders)
+            .options(
+                contains_eager(User.orders),
+                joinedload(User.addresses).joinedload(Address.dingaling),
+            )
+            .order_by(User.id)
+        )
+
+        sess = fixture_session()
+        users = sess.execute(stmt).unique().scalars().all()
+
+        eq_([u.id for u in users], [7, 9])
+        eq_(len({id(u) for u in users}), 2)
+        eq_(
+            users,
+            [
+                User(
+                    id=7,
+                    addresses=[Address(id=1)],
+                    orders=[Order(id=1), Order(id=3), Order(id=5)],
+                ),
+                User(
+                    id=9,
+                    addresses=[Address(id=5)],
+                    orders=[Order(id=2), Order(id=4)],
+                ),
+            ],
+        )
+        eq_(users[1].addresses[0].dingaling.id, 2)
+        assert "dingaling" in users[1].addresses[0].__dict__
+
+    def test_duplicate_rows_require_unique(self):
+        # boundary path: the same duplicate-PK-row result must refuse to
+        # be consumed without unique(), rather than silently returning
+        # duplicate lead objects
+        sess = fixture_session()
+        result = sess.execute(self._ce_addresses_stmt())
+
+        with expect_raises_message(
+            sa.exc.InvalidRequestError,
+            r"The unique\(\) method must be invoked on this Result",
+        ):
+            result.all()
+
+    def test_joinedload_only_pagination_paginates_distinct_parents(self):
+        User, Address = self.classes.User, self.classes.Address
+
+        # without an explicit join/contains_eager, LIMIT/OFFSET applies
+        # to distinct parent rows and collections stay fully populated
+        stmt = (
+            select(User)
+            .options(
+                joinedload(User.addresses).joinedload(Address.dingaling),
+                joinedload(User.orders),
+            )
+            .order_by(User.id)
+            .limit(2)
+        )
+
+        sess = fixture_session()
+        users = sess.execute(stmt).unique().scalars().all()
+
+        eq_([u.id for u in users], [7, 8])
+        eq_([a.id for a in users[0].addresses], [1])
+        eq_([a.id for a in users[1].addresses], [2, 3, 4])
+        eq_([o.id for o in users[0].orders], [1, 3, 5])
+
+        # offset lands on the parent that has no related rows
+        stmt_offset = (
+            select(User)
+            .options(
+                joinedload(User.addresses).joinedload(Address.dingaling),
+                joinedload(User.orders),
+            )
+            .order_by(User.id)
+            .limit(1)
+            .offset(3)
+        )
+        users = sess.execute(stmt_offset).unique().scalars().all()
+        eq_([u.id for u in users], [10])
+        eq_(users[0].addresses, [])
+        eq_(users[0].orders, [])
+
+        # offset beyond the result set
+        stmt_beyond = (
+            select(User)
+            .options(joinedload(User.addresses), joinedload(User.orders))
+            .order_by(User.id)
+            .limit(1)
+            .offset(100)
+        )
+        eq_(sess.execute(stmt_beyond).unique().scalars().all(), [])
+
+    def test_contains_eager_combination_pagination_applies_to_joined_rows(
+        self,
+    ):
+        # documented contains_eager semantics: the explicit JOIN stays
+        # inside the wrapping subquery, so LIMIT applies to the joined
+        # rows, not to distinct parents; unique() still collapses the
+        # duplicate parents that come back.  Pin this so a silent change
+        # in pagination/dedup interaction is caught.
+        sess = fixture_session()
+
+        # two joined rows: (u7, a1), (u8, a2) -> u8's collection is
+        # populated from the rows that were returned only
+        users = (
+            sess.execute(self._ce_addresses_stmt().limit(2))
+            .unique()
+            .scalars()
+            .all()
+        )
+        eq_([u.id for u in users], [7, 8])
+        eq_(len({id(u) for u in users}), 2)
+        eq_([a.id for a in users[0].addresses], [1])
+        eq_([a.id for a in users[1].addresses], [2])
+        eq_(users[1].addresses[0].dingaling.id, 1)
+        eq_([o.id for o in users[0].orders], [1, 3, 5])
+
+        # four joined rows land exactly on the parent boundary, so u8's
+        # collection is complete; fresh session so the identity map does
+        # not carry the previously populated collection
+        sess = fixture_session()
+        users = (
+            sess.execute(self._ce_addresses_stmt().limit(4))
+            .unique()
+            .scalars()
+            .all()
+        )
+        eq_([u.id for u in users], [7, 8])
+        eq_([a.id for a in users[1].addresses], [2, 3, 4])
+
+    def test_repeated_paginated_contains_eager_identity_map_consistent(self):
+        # within one session, a collection already populated by
+        # contains_eager is left untouched by subsequent paginated
+        # queries: it neither grows nor shrinks and is never duplicated
+        sess = fixture_session()
+
+        users = (
+            sess.execute(self._ce_addresses_stmt().limit(2))
+            .unique()
+            .scalars()
+            .all()
+        )
+        eq_([a.id for a in users[1].addresses], [2])
+
+        # wider page: u8's populated collection stays as first loaded
+        users = (
+            sess.execute(self._ce_addresses_stmt().limit(4))
+            .unique()
+            .scalars()
+            .all()
+        )
+        eq_([u.id for u in users], [7, 8])
+        eq_([a.id for a in users[1].addresses], [2])
+
+        # unpaginated: still the originally populated collection, with
+        # no duplicate members appended
+        users = (
+            sess.execute(self._ce_addresses_stmt()).unique().scalars().all()
+        )
+        eq_([a.id for a in users[1].addresses], [2])
+
+    def test_unique_state_per_result_interleaved_consumption(self):
+        # concurrency boundary: two results over the same statement
+        # consumed alternately; interleaving must not corrupt either
+        # result's dedup state
+        stmt = self._ce_addresses_stmt()
+
+        sess1, sess2 = fixture_session(), fixture_session()
+        it1 = iter(sess1.execute(stmt).unique().scalars())
+        it2 = iter(sess2.execute(stmt).unique().scalars())
+
+        seen1, seen2 = [], []
+        while True:
+            advanced = False
+            for it, seen in ((it1, seen1), (it2, seen2)):
+                try:
+                    seen.append(next(it).id)
+                    advanced = True
+                except StopIteration:
+                    pass
+            if not advanced:
+                break
+
+        eq_(seen1, [7, 8, 9])
+        eq_(seen2, [7, 8, 9])
+
+    @classmethod
+    def _insert_fixture_data(cls, connection):
+        headers, rows = {}, {}
+        for table, data in cls.fixtures().items():
+            if len(data) < 2:
+                continue
+            table = cls.tables[table]
+            headers[table] = data[0]
+            rows[table] = data[1:]
+        for table, fks in sort_tables_and_constraints(
+            cls._tables_metadata.tables.values()
+        ):
+            if table is None or table not in headers:
+                continue
+            connection.execute(
+                table.insert(),
+                [dict(zip(headers[table], values)) for values in rows[table]],
+            )
+
+    def test_concurrent_sessions_consistent_dedup(self):
+        # concurrency boundary: many threads running the duplicate-row
+        # combination through separate sessions/connections must each
+        # observe the identical deduplicated result and populated
+        # collections, with no shared-state or resource errors
+        expected = [
+            (7, (1,), (None,), (1, 3, 5)),
+            (8, (2, 3, 4), (1, None, None), ()),
+            (9, (5,), (2,), (2, 4)),
+        ]
+
+        stmt = self._ce_addresses_stmt()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            eng = sa.create_engine(
+                "sqlite:///" + os.path.join(tmpdir, "dedup_concurrent.db")
+            )
+            try:
+                self._tables_metadata.create_all(eng)
+                with eng.begin() as conn:
+                    self._insert_fixture_data(conn)
+
+                errors = []
+                signatures = []
+                lock = threading.Lock()
+
+                def worker():
+                    try:
+                        for _ in range(3):
+                            with Session(eng) as sess:
+                                users = (
+                                    sess.execute(stmt).unique().scalars().all()
+                                )
+                                sig = [
+                                    (
+                                        u.id,
+                                        tuple(a.id for a in u.addresses),
+                                        tuple(
+                                            (
+                                                a.dingaling.id
+                                                if a.dingaling is not None
+                                                else None
+                                            )
+                                            for a in u.addresses
+                                        ),
+                                        tuple(o.id for o in u.orders),
+                                    )
+                                    for u in users
+                                ]
+                        with lock:
+                            signatures.append(sig)
+                    except Exception as exc:  # noqa: B902
+                        with lock:
+                            errors.append(exc)
+
+                threads = [threading.Thread(target=worker) for _ in range(8)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+            finally:
+                eng.dispose()
+
+        eq_(errors, [])
+        eq_(len(signatures), 8)
+        for sig in signatures:
+            eq_(sig, expected)
 
 
 class InnerJoinSplicingTest(fixtures.MappedTest, testing.AssertsCompiledSQL):
