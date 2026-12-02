@@ -742,6 +742,58 @@ def _collect_delete_commands(
         yield params, connection
 
 
+def _per_record_update_match_count(result):
+    """Return the number of rows matched by one per-record UPDATE emit.
+
+    Each statement handled here is built for a single record and pins
+    that record's primary key; for a mapper configured with
+    ``version_id_col`` it also pins the expected ``version_id``, and
+    the accumulated count feeds the ORM optimistic-lock contract which
+    compares it against the number of records.  The basis for the
+    count is chosen explicitly so that conflict detection stays
+    correct when the DBAPI ``cursor.rowcount`` is distorted by the
+    surrounding statement shape, in particular the combination of a
+    ``version_id_col`` bulk update with triggers that perform
+    additional row writes and a ``RETURNING`` clause:
+
+    * for an UPDATE whose implicit ``RETURNING`` rows were already
+      materialized by the execution context (e.g.
+      ``return_defaults(version_id_col)`` for a server-side version
+      value), ``result.rowcount`` is the number of returned rows and is
+      therefore the exact match count;
+    * for an explicit ``RETURNING`` result owned by the persistence
+      emit path, the returned rows are counted directly.  Each returned
+      row is a row that satisfied the ``primary key + version_id``
+      predicate of the per-record UPDATE, so this basis is independent
+      of DBAPI rowcount timing for ``RETURNING`` statements (some
+      drivers, notably SQLite/pysqlite, report an unusable rowcount
+      until the result rows are fetched, see
+      :attr:`Dialect.supports_sane_rowcount_returning`) and of
+      trigger-induced changes to the reported row count;
+    * otherwise the dialect's sane DBAPI rowcount is used, preserving
+      the historical contract.
+
+    The result objects reaching this helper are internal to
+    ``_emit_update_statements``; when explicit ``RETURNING`` rows are
+    consumed for the count the result is closed to release the cursor
+    at this boundary.  Any database error raised while executing or
+    fetching propagates unchanged to the caller.
+
+    """
+
+    context = result.context
+
+    if context._is_implicit_returning:
+        return result.rowcount
+
+    if result.returns_rows and context.compiled.effective_returning:
+        returned_rows = result.fetchall()
+        result.close()
+        return len(returned_rows)
+
+    return result.rowcount
+
+
 def _emit_update_statements(
     base_mapper,
     uowtransaction,
@@ -850,6 +902,17 @@ def _emit_update_statements(
             and connection.dialect.supports_sane_multi_rowcount
         )
 
+        # When the emitted per-record UPDATE carries RETURNING, the
+        # returned row count is an exact conflict basis even on dialects
+        # whose plain rowcount is not sane for RETURNING statements or
+        # whose rowcount can be distorted by triggers.  The per-record
+        # statements always pin one primary key (and, for versioned
+        # mappers, the expected version id), so at most one row is
+        # returned per execution.
+        returning_count_basis = bool(
+            statement._returning or statement._return_defaults
+        )
+
         # change as of #8889 - if RETURNING is not going to be used anyway,
         # (applies to MySQL, MariaDB which lack UPDATE RETURNING) ensure
         # we can do an executemany UPDATE which is more efficient
@@ -884,11 +947,15 @@ def _emit_update_statements(
                         True,
                         c.returned_defaults,
                     )
-                rows += c.rowcount
-                check_rowcount = enable_check_rowcount and assert_singlerow
+                rows += _per_record_update_match_count(c)
+                check_rowcount = enable_check_rowcount and (
+                    assert_singlerow or returning_count_basis
+                )
         else:
             if not allow_executemany:
-                check_rowcount = enable_check_rowcount and assert_singlerow
+                check_rowcount = enable_check_rowcount and (
+                    assert_singlerow or returning_count_basis
+                )
                 for (
                     state,
                     state_dict,
@@ -917,7 +984,7 @@ def _emit_update_statements(
                             True,
                             c.returned_defaults,
                         )
-                    rows += c.rowcount
+                    rows += _per_record_update_match_count(c)
             else:
                 multiparams = [rec[2] for rec in records]
 
@@ -968,7 +1035,7 @@ def _emit_update_statements(
                     % (table.description, len(records), rows)
                 )
 
-        elif needs_version_id:
+        elif needs_version_id and enable_check_rowcount:
             util.warn(
                 "Dialect %s does not support updated rowcount "
                 "- versioning cannot be verified."

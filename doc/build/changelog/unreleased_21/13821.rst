@@ -1,0 +1,25 @@
+.. change::
+    :tags: bug, orm
+
+    Fixed the row-count basis used by the ORM optimistic-lock contract
+    for bulk UPDATE operations against a mapper configured with
+    :paramref:`_orm.Mapper.version_id_col`.  When the per-record UPDATE
+    emitted by ``Session.bulk_update_mappings()`` or the bulk
+    parameter-list form of :meth:`_orm.Session.execute` carried a
+    ``RETURNING`` clause (including the implicit ``RETURNING`` used to
+    fetch a server-side version value), the conflict check summed the
+    DBAPI ``cursor.rowcount`` before the ``RETURNING`` rows were
+    consumed.  On backends where
+    :attr:`Dialect.supports_sane_rowcount_returning` is False (notably
+    SQLite/pysqlite, which reports a zero rowcount for an
+    ``UPDATE ... RETURNING`` until the rows are fetched) this produced
+    a false :class:`_orm.exc.StaleDataError` on a successful update.
+    The persistence emit path now derives the matched-row count from
+    the returned rows when ``RETURNING`` is present, which is also
+    independent of row-count distortions caused by triggers that
+    perform additional writes; the dialect sane rowcount remains the
+    basis otherwise, with the previous warning when verification is not
+    possible.  The rowcount contract is now also enforced for
+    versioned mappers when the bulk UPDATE statement carries
+    additional WHERE criteria, closing a path where a stale version
+    could otherwise be reported as success.

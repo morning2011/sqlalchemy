@@ -1651,7 +1651,25 @@ class _BulkORMUpdate(_BulkUDCompileState, UpdateDMLState):
         result: _result.Result[Unpack[TupleAny]]
 
         if update_options._dml_strategy == "bulk":
-            enable_check_rowcount = not statement._where_criteria
+            mapper = update_options._subject_mapper
+            assert mapper is not None
+
+            # The per-row statements produced by ``_bulk_update`` always
+            # include the primary-key predicate and, for a versioned
+            # mapper, the expected ``version_id`` predicate.  The
+            # resulting rowcount contract is the optimistic-lock
+            # conflict detector, so it stays enabled for versioned
+            # mappers even when the user statement carries additional
+            # WHERE criteria (those criteria are ANDed into the same
+            # per-row statement and a row they exclude is a row that
+            # was not updated as contracted).  For non-versioned bulk
+            # updates with user criteria, the historical behavior is
+            # retained: extra criteria may legitimately exclude
+            # parameter rows, so no exact per-record count is asserted.
+            enable_check_rowcount = (
+                not statement._where_criteria
+                or mapper._version_id_prop is not None
+            )
 
             assert update_options._synchronize_session != "fetch"
 
@@ -1666,8 +1684,6 @@ class _BulkORMUpdate(_BulkUDCompileState, UpdateDMLState):
                     "execution option to bypass synchronize of persistent "
                     "objects."
                 )
-            mapper = update_options._subject_mapper
-            assert mapper is not None
             assert session._transaction is not None
             result = _bulk_update(
                 mapper,
