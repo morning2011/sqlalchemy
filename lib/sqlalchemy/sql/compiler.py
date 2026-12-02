@@ -2239,7 +2239,9 @@ class SQLCompiler(Compiled):
                     replacement_expressions[escaped_name] = (
                         self.render_literal_bindparam(
                             parameter,
-                            render_literal_value=parameters.pop(escaped_name),
+                            render_literal_value=self._pop_postcompile_parameter(
+                                parameters, name, escaped_name
+                            ),
                         )
                     )
                 continue
@@ -2260,7 +2262,9 @@ class SQLCompiler(Compiled):
                     # into the given dictionary.   default dialect will
                     # use these param names directly as they will not be
                     # in the escaped_bind_names dictionary.
-                    values = parameters.pop(name)
+                    values = self._pop_postcompile_parameter(
+                        parameters, name, escaped_name
+                    )
 
                     leep_res = self._literal_execute_expanding_parameter(
                         escaped_name,
@@ -3506,9 +3510,72 @@ class SQLCompiler(Compiled):
             % self.dialect.name
         )
 
+    @staticmethod
+    def _pop_postcompile_parameter(
+        parameters: _MutableCoreSingleExecuteParams,
+        name: str,
+        escaped_name: str,
+    ) -> Any:
+        """Pop the value of a post-compile parameter from ``parameters``.
+
+        The parameter mapping produced by :meth:`construct_params` is
+        keyed by the unescaped bind name when ``escape_names=False``,
+        which is the convention used by the engine execution context and
+        the test assertion helpers, and by the escaped render name when
+        :meth:`construct_expanded_state` is called with its public
+        default of ``escape_names=True``.  Post-compile processing then
+        renders the parameter under the escaped token name, so both key
+        conventions are accepted here.  This keeps expanding parameters
+        whose names require escaping (e.g. ``"[a b]"``) working through
+        every entry point instead of raising ``KeyError`` at the
+        expansion boundary.
+
+        """
+        if name in parameters:
+            return parameters.pop(name)
+        if escaped_name != name and escaped_name in parameters:
+            return parameters.pop(escaped_name)
+        return parameters.pop(name)
+
+    @staticmethod
+    def _coerce_expanding_values(values: Any) -> Sequence[Any]:
+        """Normalize the value collection of an expanding bind parameter.
+
+        ``None`` and an empty collection both denote an empty IN list and
+        keep the established empty-set rendering and its NULL semantics.
+        Other non-string iterables are materialized so that the shape
+        checks and the generated element names are deterministic for a
+        single expansion; scalar values and strings are rejected with a
+        descriptive :class:`~sqlalchemy.exc.InvalidRequestError` instead
+        of failing with a raw ``TypeError``/``KeyError`` part way through
+        rendering, leaving the compiled statement reusable.
+
+        """
+        if values is None:
+            return ()
+        if isinstance(values, (str, bytes)):
+            raise exc.InvalidRequestError(
+                "Expanding bind parameter expects a list, tuple or other "
+                "sequence of values for its IN expression; got a %s.  Pass "
+                "the values as a collection, e.g. "
+                "bindparam('x', expanding=True) executed with "
+                '{"x": [1, 2]}.' % type(values).__name__
+            )
+        if isinstance(values, collections_abc.Sequence):
+            return values
+        if isinstance(values, collections_abc.Iterable):
+            return list(values)
+        raise exc.InvalidRequestError(
+            "Expanding bind parameter expects an iterable collection of "
+            "values for its IN expression; got %r (type %s)."
+            % (values, type(values).__name__)
+        )
+
     def _literal_execute_expanding_parameter_literal_binds(
         self, parameter, values, bind_expression_template=None
     ):
+        values = self._coerce_expanding_values(values)
+
         typ_dialect_impl = parameter.type._unwrapped_dialect_impl(self.dialect)
 
         if not values:
@@ -3596,6 +3663,8 @@ class SQLCompiler(Compiled):
         the value of the other parameter.  See :ticket:`13695`.
 
         """
+        values = self._coerce_expanding_values(values)
+
         if parameter.literal_execute:
             return self._literal_execute_expanding_parameter_literal_binds(
                 parameter, values
