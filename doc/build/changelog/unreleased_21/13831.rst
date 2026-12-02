@@ -1,0 +1,18 @@
+.. change::
+    :tags: bug, orm
+
+    Hardened recovery after a failing :meth:`_orm.Session.flush` inside a
+    SAVEPOINT started by :meth:`_orm.Session.begin_nested`.  When the flush
+    failure is an ordinary database error the savepoint-scoped rollback and
+    snapshot restoration already reconcile the identity map and expiration
+    state and leave the outer transaction committable; the recovery chain now
+    additionally detects the boundary case where the underlying connection
+    was fatally invalidated (for example a disconnect or a cancellation /
+    exit exception such as ``KeyboardInterrupt`` or
+    ``asyncio.CancelledError``).  In that case a SAVEPOINT rollback cannot
+    isolate the damage and the engine would refuse to reconnect while the
+    root transaction marker remained; the Session chain is now rolled back
+    canonically, restoring the root snapshot and leaving the Session in the
+    same consistent state as after :meth:`_orm.Session.rollback`, ready to
+    begin a new transaction.  Ordinary flush failures and the documented
+    savepoint recovery flow are unchanged.

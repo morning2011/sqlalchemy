@@ -4768,6 +4768,48 @@ class Session(_SessionClassMethods, EventTarget):
         except:
             with util.safe_reraise():
                 transaction.rollback(_capture_exception=True)
+                self._recover_after_invalidated_flush()
+
+    def _recover_after_invalidated_flush(self) -> None:
+        """Canonicalize the Session transaction chain after a flush that
+        fatally invalidated a connection.
+
+        The flush's internal rollback already rolled back the innermost
+        transaction boundary (a SAVEPOINT when :meth:`Session.begin_nested`
+        was in use) and restored its snapshot.  When the underlying
+        connection was invalidated -- for example by a disconnect or by a
+        cancellation / exit exception such as ``KeyboardInterrupt`` or
+        ``asyncio.CancelledError`` -- a SAVEPOINT rollback cannot isolate
+        the damage: the engine refuses to reconnect while the root
+        transaction marker is still attached to the dead connection, so the
+        outer transaction can no longer be committed or continued.
+
+        In that boundary case the whole Session chain is rolled back, which
+        restores the root snapshot (identity map and expiration state) and
+        leaves the Session in the same consistent state as after
+        :meth:`Session.rollback`, ready to begin a new transaction.  For
+        ordinary flush failures the connection remains usable and this is
+        a no-op, preserving the savepoint-scoped recovery and the usual
+        "call Session.rollback()" contract.
+
+        """
+        trans = self._transaction
+        if trans is None:
+            return
+
+        root = trans
+        while root._parent is not None:
+            root = root._parent
+
+        for (
+            connection,
+            _transaction,
+            _should_commit,
+            _autoclose,
+        ) in root._connections.values():
+            if connection.invalidated:
+                self.rollback()
+                break
 
     def bulk_save_objects(
         self,
